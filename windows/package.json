@@ -1,0 +1,61 @@
+{
+  "name": "downloader",
+  "productName": "Downloader",
+  "version": "1.0.0",
+  "description": "A small, quiet app to download video and audio as MP4 or MP3.",
+  "main": "main.js",
+  "author": "Mattes",
+  "license": "MIT",
+  "homepage": "https://github.com/mattes-flowspace/downloader-mac",
+  "repository": "github:mattes-flowspace/downloader-mac",
+  "scripts": {
+    "start": "electron .",
+    "smoke": "node test/smoke.js",
+    "dist": "electron-builder --win nsis --x64 --publish never"
+  },
+  "build": {
+    "appId": "io.github.mattes-flowspace.downloader",
+    "productName": "Downloader",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "engine.js",
+      "preload.js",
+      "renderer/**",
+      "build/icon.png",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.png",
+      "artifactName": "Downloader-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "shortcutName": "Downloader"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "mattes-flowspace",
+      "repo": "downloader-mac"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0"
+  }
+}

@@ -1,0 +1,71 @@
+name: Windows
+
+# Builds and tests the Windows app on a real Windows machine.
+# - every push/PR touching windows/: build + smoke test, installer kept as a workflow artifact
+# - a published release (zsh release.sh): also uploads the installer to that release
+# - manual run with a tag: uploads to that existing release
+
+on:
+  push:
+    branches: [main]
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  pull_request:
+    paths: ['windows/**', '.github/workflows/windows.yml']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to attach the installer to (e.g. v1.1.0); leave empty to only build'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag || github.ref }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: windows/package-lock.json
+
+      - run: npm ci
+
+      - name: Set version
+        shell: bash
+        run: |
+          if [ -n "$TAG" ]; then V="${TAG#v}"; else V="$(tr -d '[:space:]' < ../VERSION)"; fi
+          npm version "$V" --no-git-tag-version --allow-same-version
+          echo "Version $V"
+
+      - name: Smoke test (tools install, compression, MP3, YouTube)
+        run: node test/smoke.js
+
+      - name: Build installer
+        run: npx electron-builder --win nsis --x64 --publish never
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Downloader-Windows
+          path: |
+            windows/dist/*.exe
+            windows/dist/latest.yml
+
+      - name: Attach to release
+        if: env.TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/*.exe dist/*.exe.blockmap dist/latest.yml --clobber

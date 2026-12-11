@@ -477,6 +477,10 @@ final class Queue: ObservableObject {
             let h = r == .source ? srcH : r.rawValue
             if !heights.contains(h) { heights.append(h) }
         }
+        if heights.isEmpty {
+            item.log += "All chosen resolutions are larger than the source — using the source size (\(srcH)p).\n"
+            heights = [srcH]
+        }
 
         var ok = true
         for (i, h) in heights.enumerated() {

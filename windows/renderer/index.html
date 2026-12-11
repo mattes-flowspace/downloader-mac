@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
+  <title>Downloader</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="titlebar"></div>
+
+  <main>
+    <header>
+      <h1>Downloader<span class="dot"></span></h1>
+      <span id="versions" class="versions"></span>
+    </header>
+
+    <div id="banners"></div>
+
+    <section class="plate">
+      <div class="caption">Add to queue</div>
+      <div class="row gap10">
+        <input id="link" class="well-input" type="text" spellcheck="false" autocomplete="off"
+               placeholder="Video, playlist or channel link — or drop files">
+        <button id="add" class="round" title="Add to queue (Enter)">
+          <svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>
+        </button>
+      </div>
+      <div class="row gap8 mt10">
+        <button id="paste" class="key">Paste</button>
+        <button id="files" class="key">Add Files…</button>
+        <span class="grow"></span>
+        <span class="note">Channels &amp; playlists are saved in their own folder and resume where they left off.</span>
+      </div>
+    </section>
+
+    <section class="plate grid">
+      <div class="caption">Format</div>
+      <div class="row">
+        <div class="switch" id="format">
+          <button data-v="mp4">MP4 Video</button><button data-v="mp3">MP3 Audio</button>
+        </div>
+        <span class="grow"></span>
+        <label class="toggle" title="For a video link that is part of a playlist, download the full playlist. Channel links always download everything.">
+          <span>Whole playlist</span><input id="playlist" type="checkbox"><i></i>
+        </label>
+      </div>
+
+      <div class="caption video-only">Resolution</div>
+      <div class="row gap4 video-only" id="resolutions"></div>
+
+      <div class="caption video-only">Compression</div>
+      <div class="row gap14 video-only">
+        <div class="switch" id="compression">
+          <button data-v="none">Original</button><button data-v="high">High</button><button data-v="balanced">Balanced</button><button data-v="small">Small</button>
+        </div>
+        <div class="switch" id="codec" title="H.265: smaller files, slower to encode.">
+          <button data-v="h264">H.264</button><button data-v="hevc">H.265</button>
+        </div>
+      </div>
+
+      <div class="caption">Save to</div>
+      <div class="row gap8">
+        <svg class="folder-icon" viewBox="0 0 16 16"><path d="M1.5 4.5v8h13v-6.5h-7l-1.5-1.5z"/></svg>
+        <span id="folder" class="path"></span>
+        <span class="grow"></span>
+        <button id="change" class="key">Change…</button>
+        <button id="open" class="key">Open</button>
+      </div>
+
+      <div></div>
+      <div id="hint" class="note"></div>
+    </section>
+
+    <section class="plate queue" id="queue-plate">
+      <div class="row gap10">
+        <div class="caption">Queue</div>
+        <span id="count" class="count"></span>
+        <span class="grow"></span>
+        <button id="log-toggle" class="key">Log</button>
+        <button id="clear" class="key">Clear Finished</button>
+        <button id="pause" class="round small" title="Start / pause queue"></button>
+      </div>
+      <div class="rule"></div>
+      <div id="empty" class="empty">
+        <svg viewBox="0 0 24 24"><path d="M12 3v13M6 10l6 6 6-6M4 21h16"/></svg>
+        <span>Nothing queued</span>
+      </div>
+      <div id="list" class="list"></div>
+    </section>
+
+    <section class="plate log hidden" id="log-plate">
+      <div class="caption" id="log-title">Log</div>
+      <pre id="log"></pre>
+    </section>
+  </main>
+
+  <div id="drop" class="drop hidden"><span>Drop to add</span></div>
+
+  <script src="app.js"></script>
+</body>
+</html>
