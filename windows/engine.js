@@ -184,8 +184,24 @@ function isCollection(input) {
   return false;
 }
 
-/** A bare YouTube channel URL lists tabs, not videos: point it at the Videos tab. */
+function instagramURL(input) {
+  try {
+    const u = new URL(input.includes('://') ? input : `https://${input}`);
+    return /^(www\.|m\.)?instagram\.com$|^(www\.)?instagr\.am$/i.test(u.hostname) ? u : null;
+  } catch { return null; }
+}
+
+/** Single posts and Reels: /p/ID, /reel/ID, /reels/ID, /tv/ID (optionally after a user name) and /share/… links. */
+function isInstagramPost(input) {
+  const u = instagramURL(input);
+  return !!u && /^\/(share\/.+|([^/]+\/)?(p|tv|reels?)\/(?!audio(\/|$))[^/]+)/.test(u.pathname);
+}
+
+/** Gives Instagram links one form, and points a bare YouTube channel URL
+ *  (which lists tabs, not videos) at its Videos tab. */
 function normalize(input) {
+  const ig = instagramURL(input);
+  if (ig) return 'https://www.instagram.com' + ig.pathname;
   let u;
   try { u = new URL(input); } catch { return input; }
   if (!u.hostname.toLowerCase().includes('youtube.com')) return input;
@@ -237,7 +253,7 @@ class Queue extends EventEmitter {
         state: 'waiting', progress: 0, detail: 'Waiting', log: '',
         entryLo: 0, entryHi: 1, stepLo: 0, stepHi: 1,
       };
-      item.collection = !local && (settings.wholePlaylist || isCollection(input));
+      item.collection = !local && !instagramURL(input) && (settings.wholePlaylist || isCollection(input));
       this.items.push(item);
     }
     this.changed();
@@ -283,7 +299,7 @@ class Queue extends EventEmitter {
     let item;
     while (!this.paused && (item = this.items.find(i => i.state === 'waiting'))) {
       this.current = item;
-      Object.assign(item, { state: 'running', log: '', progress: 0 });
+      Object.assign(item, { state: 'running', log: '', progress: 0, failure: null });
       this.changed();
       let ok = false;
       try { ok = await this.process(item); } catch (e) { item.log += `${e.message}\n`; }
@@ -294,7 +310,7 @@ class Queue extends EventEmitter {
           item.state = ok ? 'done' : 'failed';
           if (ok) item.progress = 1;
           if (ok && !item.collection && item.detail !== 'Already downloaded') item.detail = 'Done';
-          if (!ok) item.detail = 'Failed — see log';
+          if (!ok) item.detail = item.failure || 'Failed — see log';
         }
       }
       this.current = null;
@@ -333,6 +349,7 @@ class Queue extends EventEmitter {
     const t = { yt: this.tools.find('yt-dlp'), ff, probe };
     if (item.localFile) return this.processLocal(item, t);
     if (!t.yt) { this.logLine(item, 'yt-dlp is not installed.'); return false; }
+    if (instagramURL(item.input)) return this.processInstagram(item, t);
     return item.collection ? this.processCollection(item, t) : this.processURL(item, item.input, item.destination, t);
   }
 
@@ -420,12 +437,93 @@ class Queue extends EventEmitter {
       const ok = await this.ytdlp(item, t.yt, [...base, '-P', tmp, '-o', '%(title)s.%(ext)s',
         '-f', `bv*${cap}+ba/b${cap}/bv*+ba/b`, '--merge-output-format', 'mkv', url]);
       if (!ok) return false;
-      const media = (await fsp.readdir(tmp)).filter(f => !/\.(part|ytdl|json|jpg|webp|png)$/i.test(f));
+      const media = await mediaFiles(tmp);
       if (!media.length) { this.logLine(item, 'Downloaded file not found.'); return false; }
       return await this.encodeVersions(item, path.join(tmp, media[0]), dir, t, 0.35); // await: keep tmp until encoding is done
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
+  }
+
+  /** An Instagram post or Reel. Differs from other sites: every post by one account has the
+   *  same title (so the id goes into the file name), one post can hold several videos mixed
+   *  with photos, and most videos are portrait (so "720p" means the short side). */
+  async processInstagram(item, t) {
+    const s = item.settings, url = item.input, dir = item.destination;
+    if (!isInstagramPost(url)) {
+      this.logLine(item, "Profiles, stories and hashtags can't be downloaded. Open a single post or Reel on Instagram and paste its link.");
+      item.failure = 'Paste the link of a single post or Reel';
+      return false;
+    }
+    const base = ['--newline', '--no-mtime', '--embed-metadata', '--ffmpeg-location', path.dirname(t.ff)];
+    const name = '%(title)s [%(id)s]';
+    const say = d => { item.detail = d; this.changed(); };
+
+    if (s.format === 'mp3') {
+      say('Downloading audio…');
+      this.setStep(item, 0, 1);
+      return this.instagramFetch(item, t.yt, [...base, '-P', dir, '-o', `${name}.%(ext)s`, '-f', 'ba/b*[acodec!=?none]',
+        '-x', '--audio-format', 'mp3', '--audio-quality', '0', '--embed-thumbnail', url]);
+    }
+
+    if (s.compression === 'none') {
+      let ok = true;
+      const res = sortedRes(s);
+      for (const [i, r] of res.entries()) {
+        if (this.aborted(item)) return false;
+        this.setStep(item, i / res.length, (i + 1) / res.length);
+        say(`Downloading ${resLabel(r)}…`);
+        const args = [...base, '-P', dir, '-o', `${name} [%(resolution)s].%(ext)s`,
+          '-f', 'bv*+ba/b', '-S', `${r === 0 ? 'res' : `res:${r}`},vcodec:h264`,
+          '--merge-output-format', 'mp4', '--remux-video', 'mp4', url];
+        if (!(await this.instagramFetch(item, t.yt, args))) ok = false;
+      }
+      return ok;
+    }
+
+    const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'Downloader-'));
+    try {
+      // Always the best source: posts are small, and in-between sizes (472p) would miss the chosen one.
+      say('Downloading source…');
+      this.setStep(item, 0, 0.35);
+      let ok = await this.instagramFetch(item, t.yt, [...base, '-P', tmp, '-o', `${name}.%(ext)s`,
+        '-f', 'bv*+ba/b', '-S', 'res', '--merge-output-format', 'mkv', url]);
+      if (this.aborted(item)) return false;
+      const media = await mediaFiles(tmp);
+      if (!media.length) return false;
+      const span = 0.65 / media.length;
+      for (const [i, f] of media.entries()) {
+        if (this.aborted(item)) return false;
+        if (!(await this.encodeVersions(item, path.join(tmp, f), dir, t, 0.35 + span * i, 0.35 + span * (i + 1), true))) ok = false;
+      }
+      return ok;
+    } finally {
+      await fsp.rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  /** Runs yt-dlp for a post. Photos (and silent videos, for MP3) inside a post with several
+   *  items are reported as errors by yt-dlp, but don't count as a failure if a video was saved. */
+  async instagramFetch(item, yt, args) {
+    const before = item.log.length;
+    const ok = await this.ytdlp(item, yt, args);
+    const lines = item.log.slice(before).split('\n');
+    const got = lines.some(l => l.startsWith('[download] Destination: ') || l.includes('has already been downloaded'));
+    const errors = lines.filter(l => l.startsWith('ERROR:'));
+    const isPhoto = l => /No video formats found|There is no video in this post/.test(l);
+    const isSilent = l => l.includes('Requested format is not available');
+    if (ok && got) return true;
+    if (got && errors.length && errors.every(l => isPhoto(l) || isSilent(l))) return true;
+
+    if (errors.some(l => /log in|login|logged-in|registered users|restricted video|rate-limit|empty media response/i.test(l))) {
+      item.failure = 'Not public, or Instagram is blocking — try later';
+      this.logLine(item, 'Only public posts can be downloaded. If you can open this one without logging in, Instagram is limiting downloads — wait a while and retry.');
+    } else if (!got && errors.some(isSilent)) {
+      item.failure = 'This video has no sound';
+    } else if (!got && ((ok && !errors.length) || errors.some(isPhoto))) {
+      item.failure = 'No video in this post';
+    }
+    return false;
   }
 
   async processLocal(item, t) {
@@ -438,35 +536,38 @@ class Queue extends EventEmitter {
     return this.encodeVersions(item, item.localFile, item.destination, t, 0);
   }
 
-  async encodeVersions(item, file, dir, t, stepFrom) {
+  /** shortSide: measure portrait videos by width, so 720×1280 counts as 720p. */
+  async encodeVersions(item, file, dir, t, stepFrom, stepTo = 1, shortSide = false) {
     const s = item.settings;
     const info = await this.probe(item, file, t.probe);
     if (!info.height) { this.logLine(item, `No video stream in ${path.basename(file)}`); return false; }
+    const portrait = shortSide && info.width < info.height;
+    const src = portrait ? info.width : info.height;
     const title = path.parse(file).name;
     const comp = COMPRESSION[s.compression === 'none' ? 'high' : s.compression];
 
     const heights = [];
     for (const r of sortedRes(s)) {
-      if (r !== 0 && r > info.height) { this.logLine(item, `Skipped ${resLabel(r)}: source is only ${info.height}p`); continue; }
-      const h = r === 0 ? info.height : r;
+      if (r !== 0 && r > src) { this.logLine(item, `Skipped ${resLabel(r)}: source is only ${src}p`); continue; }
+      const h = r === 0 ? src : r;
       if (!heights.includes(h)) heights.push(h);
     }
     if (!heights.length) {
-      this.logLine(item, `All chosen resolutions are larger than the source — using the source size (${info.height}p).`);
-      heights.push(info.height);
+      this.logLine(item, `All chosen resolutions are larger than the source — using the source size (${src}p).`);
+      heights.push(src);
     }
 
     let ok = true;
     for (const [i, h] of heights.entries()) {
       if (this.aborted(item)) return false;
-      const span = (1 - stepFrom) / Math.max(heights.length, 1);
+      const span = (stepTo - stepFrom) / Math.max(heights.length, 1);
       this.setStep(item, stepFrom + span * i, stepFrom + span * (i + 1));
       const tag = `${h}p-${comp.tag}${s.hevc ? '-hevc' : ''}`;
       const out = path.join(dir, `${title} [${tag}].mp4`);
       if (!item.collection) { item.detail = `Encoding ${h}p · ${comp.label}${s.hevc ? ' · H.265' : ''}…`; this.changed(); }
 
       const args = ['-i', file, '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '0'];
-      if (h !== info.height) args.push('-vf', `scale=-2:${h}`);
+      if (h !== src) args.push('-vf', portrait ? `scale=${h}:-2` : `scale=-2:${h}`);
       args.push(...(s.hevc ? ['-c:v', 'libx265', '-tag:v', 'hvc1', '-x265-params', 'log-level=error'] : ['-c:v', 'libx264']));
       args.push('-preset', 'medium', '-crf', String(comp.crf[s.hevc ? 1 : 0]), '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', comp.audio, '-movflags', '+faststart', out);
@@ -486,7 +587,7 @@ class Queue extends EventEmitter {
       this.logLine(item, line);
       if (item.collection) return;
       if (line.startsWith('[download] Destination: ')) {
-        item.title = path.parse(line.slice(24)).name.replace(/\.f\d+$/, '').replace(/ \[\d+p\]$/, '');
+        item.title = path.parse(line.slice(24)).name.replace(/\.f(\d+|dash-\w+)$/, '').replace(/ \[(\d+p|\d+x\d+)\]$/, '');
       }
       if (line.includes('has already been downloaded')) item.detail = 'Already downloaded';
       if (line.startsWith('[ExtractAudio]')) item.detail = 'Converting to MP3…';
@@ -511,14 +612,17 @@ class Queue extends EventEmitter {
   }
 
   async probe(item, file, ffprobe) {
-    const r = run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=height:format=duration',
+    const r = run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height:format=duration',
       '-of', 'default=nw=1', file], { env: this.tools.env });
     await r.code;
+    const w = r.output.match(/^width=(\d+)/m);
     const h = r.output.match(/^height=(\d+)/m);
     const d = r.output.match(/^duration=([\d.]+)/m);
-    return { height: h ? Number(h[1]) : null, duration: d ? Number(d[1]) : null };
+    return { width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null, duration: d ? Number(d[1]) : null };
   }
 }
+
+const mediaFiles = async dir => (await fsp.readdir(dir)).filter(f => !/\.(part|ytdl|json|jpg|webp|png)$/i.test(f)).sort();
 
 function localFile(line) {
   let s = line.trim().replace(/^["']|["']$/g, '');
@@ -563,4 +667,4 @@ async function latestTag(repo) {
   } catch { return null; }
 }
 
-module.exports = { Tools, Queue, run, splitInputs, isNewer, latestTag, summary, isCollection, normalize, IS_WIN };
+module.exports = { Tools, Queue, run, splitInputs, isNewer, latestTag, summary, isCollection, isInstagramPost, normalize, IS_WIN };

@@ -2,17 +2,19 @@
 //   node test/smoke.js
 //
 // Required: tools install, local compression into several versions, MP3 conversion.
-// Online (YouTube video + channel): must pass too, except when YouTube refuses the
-// machine as a bot (common on CI servers) — then it is reported as a warning.
+// Online (YouTube video + channel, Instagram): must pass too, except when the site refuses
+// the machine as a bot (common on CI servers) — then it is reported as a warning.
 'use strict';
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { Tools, Queue, run } = require('../engine');
+const { Tools, Queue, run, isInstagramPost, normalize } = require('../engine');
 
 const VIDEO = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'; // "Me at the zoo", 19 s
 const CHANNEL = 'https://www.youtube.com/@jawed';
+const REEL = 'https://www.instagram.com/reel/Chunk8-jurw/?igsh=test'; // portrait 720×1280, silent
+const CAROUSEL = 'https://www.instagram.com/p/BQ0eAlwhDrw/'; // three videos in one post
 const BOT_CHECK = /confirm you.re not a bot|Sign in to confirm|HTTP Error 429/i;
 
 const base = { format: 'mp4', resolutions: [0], compression: 'none', hevc: false, wholePlaylist: false };
@@ -38,6 +40,16 @@ async function main() {
   const tools = new Tools(path.join(work, 'bin'));
   let failed = false;
   const fail = msg => { failed = true; console.log(`✗ ${msg}`); };
+
+  // 0. Instagram links
+  for (const [url, expected] of [
+    ['instagram.com/reel/abc/?igsh=x', true], ['https://www.instagram.com/user/reel/abc', true],
+    ['https://www.instagram.com/reels/abc/', true], ['https://www.instagram.com/share/reel/abc', true],
+    ['https://www.instagram.com/user/', false], ['https://www.instagram.com/user/reels/', false],
+    ['https://www.instagram.com/stories/user/123/', false], ['https://www.instagram.com/reels/audio/12/', false],
+    ['https://notinstagram.com/p/abc', false],
+  ]) if (isInstagramPost(url) !== expected) fail(`isInstagramPost(${url}) should be ${expected}`);
+  if (normalize('instagram.com/reel/abc/?igsh=x') !== 'https://www.instagram.com/reel/abc/') fail('normalize Instagram link');
 
   // 1. Tools
   if (tools.canInstall) {
@@ -86,6 +98,29 @@ async function main() {
   else {
     fail(`online files missing: ${webMissing.join(', ')}`);
     for (const i of online.items) if (i.state !== 'done') console.log(i.log);
+  }
+
+  // 4. Online: Instagram Reel (compressed, sound-only) and a post with several videos
+  const insta = new Queue(tools);
+  const instaOut = path.join(work, 'instagram');
+  fs.mkdirSync(instaOut);
+  insta.add([REEL], { ...base, resolutions: [480], compression: 'small', wholePlaylist: true }, instaOut);
+  insta.add([REEL], { ...base, format: 'mp3' }, instaOut);
+  insta.add([CAROUSEL], { ...base }, instaOut);
+  await runQueue(insta);
+  for (const i of insta.items) console.log(`  ${i.state.padEnd(7)} ${i.title} — ${i.detail}`);
+  if (insta.items.some(i => /^Not public/.test(i.detail) || BOT_CHECK.test(i.log))) {
+    console.log('⚠ Instagram refused this machine — Instagram part skipped.');
+  } else {
+    const names = listFiles(instaOut).sort();
+    const expected = ['BQ0dSaohpPW] [640x640', 'BQ0dT7RBFeF] [640x640', 'BQ0dTpOhuHT] [640x640', 'Chunk8-jurw] [480p-small']
+      .map(n => `Video by instagram [${n}].mp4`);
+    if (JSON.stringify(names) === JSON.stringify(expected) && insta.items[1].detail === 'This video has no sound') {
+      console.log('✓ Instagram Reel and post with several videos');
+    } else {
+      fail(`Instagram files: ${names.join(', ')}`);
+      for (const i of insta.items) if (i.state !== 'done') console.log(i.log);
+    }
   }
 
   fs.rmSync(work, { recursive: true, force: true });

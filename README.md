@@ -3,7 +3,7 @@
 <h1 align="center">Downloader</h1>
 
 <p align="center">A small, quiet app for <b>Mac and Windows</b> to save video and audio from the web as MP4 or MP3.<br>
-YouTube (including whole channels and playlists), SoundCloud, Mixcloud and <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">over a thousand other sites</a>.</p>
+YouTube (including whole channels and playlists), Instagram videos and Reels, SoundCloud, Mixcloud and <a href="https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md">over a thousand other sites</a>.</p>
 
 <p align="center"><a href="https://github.com/mattes-flowspace/downloader-mac/releases/latest"><b>Download the latest release</b></a></p>
 
@@ -14,6 +14,7 @@ YouTube (including whole channels and playlists), SoundCloud, Mixcloud and <a hr
 - **Queue** — paste links one after another; they download in order. Each item keeps its own settings.
 - **MP4 or MP3** — best quality by default; MP3s get tags and cover art.
 - **Channels & playlists** — paste a channel (`youtube.com/@name`), playlist or SoundCloud set. Everything lands in its own folder, and adding it again later only fetches what's new.
+- **Instagram** — paste the link of a public Reel or post. Posts with several videos save all of them. File names include the post's ID, like `Video by name [Chunk8-jurw] [720x1280].mp4`. Whole profiles, stories and private posts aren't supported.
 - **Several resolutions at once** — pick 1080p, 720p and 480p and get three files, named `Title [720p].mp4`.
 - **Compression** — re-encode to High / Balanced / Small, in H.264 or H.265 (`Title [720p-balanced].mp4`). Works on local video files too: drag them onto the window.
 - **Updates** — the app checks GitHub for new versions of itself and of yt-dlp, and installs them with one click.

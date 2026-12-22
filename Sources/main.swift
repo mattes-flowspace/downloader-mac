@@ -130,6 +130,8 @@ final class QueueItem: ObservableObject, Identifiable {
     @Published var detail = "Waiting"
     @Published var log = ""
     @Published var outputFolder: URL
+    /// Short reason shown instead of "Failed — see log".
+    var failure: String?
 
     // Progress scoping: entries of a channel split 0…1, steps split each entry.
     private var entryLo = 0.0, entryHi = 1.0
@@ -144,7 +146,9 @@ final class QueueItem: ObservableObject, Identifiable {
         self.title = localFile?.deletingPathExtension().lastPathComponent ?? input
     }
 
-    var isCollection: Bool { localFile == nil && (settings.wholePlaylist || URLKind.isCollection(input)) }
+    var isCollection: Bool {
+        localFile == nil && !URLKind.isInstagram(input) && (settings.wholePlaylist || URLKind.isCollection(input))
+    }
 
     func setEntry(_ index: Int, of count: Int) {
         entryLo = Double(index) / Double(max(count, 1))
@@ -174,8 +178,25 @@ enum URLKind {
         return false
     }
 
-    /// A bare YouTube channel URL lists tabs, not videos: point it at the Videos tab.
+    private static func instagramURL(_ s: String) -> URL? {
+        guard let u = URL(string: s.contains("://") ? s : "https://" + s), let host = u.host?.lowercased(),
+              ["instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am", "www.instagr.am"].contains(host)
+        else { return nil }
+        return u
+    }
+
+    static func isInstagram(_ s: String) -> Bool { instagramURL(s) != nil }
+
+    /// Single posts and Reels: /p/ID, /reel/ID, /reels/ID, /tv/ID (optionally after a user name) and /share/… links.
+    static func isInstagramPost(_ s: String) -> Bool {
+        guard let u = instagramURL(s) else { return false }
+        return u.path.range(of: #"^/(share/.+|([^/]+/)?(p|tv|reels?)/(?!audio(/|$))[^/]+)"#, options: .regularExpression) != nil
+    }
+
+    /// Gives Instagram links one form, and points a bare YouTube channel URL
+    /// (which lists tabs, not videos) at its Videos tab.
     static func normalize(_ s: String) -> String {
+        if let u = instagramURL(s) { return "https://www.instagram.com" + u.path }
         guard let u = URL(string: s), let host = u.host?.lowercased(), host.contains("youtube.com") else { return s }
         let comps = u.path.split(separator: "/")
         let isChannelRoot = (comps.count == 1 && comps[0].hasPrefix("@"))
@@ -304,6 +325,7 @@ final class Queue: ObservableObject {
                 current = item
                 item.state = .running
                 item.log = ""
+                item.failure = nil
                 let ok = await run(item)
                 if item.state == .running {
                     if paused {
@@ -313,7 +335,7 @@ final class Queue: ObservableObject {
                         item.state = ok ? .done : .failed
                         item.progress = ok ? 1 : item.progress
                         if ok && !item.isCollection && item.detail != "Already downloaded" { item.detail = "Done" }
-                        if !ok { item.detail = "Failed — see log" }
+                        if !ok { item.detail = item.failure ?? "Failed — see log" }
                     }
                 }
                 current = nil
@@ -341,6 +363,7 @@ final class Queue: ObservableObject {
             return false
         }
         let tools = (yt, ff, probe)
+        if URLKind.isInstagram(item.input) { return await processInstagram(item, tools) }
         return item.isCollection ? await processCollection(item, tools) : await processURL(item.input, into: item.destination, item, tools)
     }
 
@@ -443,10 +466,98 @@ final class Queue: ObservableObject {
                            "-f", "bv*\(cap)+ba/b\(cap)/bv*+ba/b", "--merge-output-format", "mkv", url]
         guard await ytDlp(tools.yt, args, item) else { return false }
 
-        let files = (try? FileManager.default.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil)) ?? []
-        let media = files.filter { !["part", "ytdl", "json", "jpg", "webp", "png"].contains($0.pathExtension) }
-        guard let file = media.first else { item.log += "Downloaded file not found.\n"; return false }
+        guard let file = mediaFiles(in: tmp).first else { item.log += "Downloaded file not found.\n"; return false }
         return await encodeVersions(of: file, into: dir, item, tools, stepFrom: 0.35)
+    }
+
+    /// An Instagram post or Reel. Differs from other sites: every post by one account has the
+    /// same title (so the id goes into the file name), one post can hold several videos mixed
+    /// with photos, and most videos are portrait (so "720p" means the short side).
+    private func processInstagram(_ item: QueueItem, _ tools: ToolPaths) async -> Bool {
+        let s = item.settings, url = item.input, dir = item.destination
+        guard URLKind.isInstagramPost(url) else {
+            item.log += "Profiles, stories and hashtags can't be downloaded. Open a single post or Reel on Instagram and paste its link.\n"
+            item.failure = "Paste the link of a single post or Reel"
+            return false
+        }
+        let base = ["--newline", "--no-mtime", "--embed-metadata", "--ffmpeg-location", tools.ff]
+        let name = "%(title)s [%(id)s]"
+
+        if s.format == .mp3 {
+            item.detail = "Downloading audio…"
+            item.setStep(0, 1)
+            return await instagramFetch(tools.yt, base + ["-P", dir.path, "-o", name + ".%(ext)s",
+                                                          "-f", "ba/b*[acodec!=?none]",
+                                                          "-x", "--audio-format", "mp3", "--audio-quality", "0",
+                                                          "--embed-thumbnail", url], item)
+        }
+
+        if s.compression == .none {
+            var ok = true
+            let res = s.sortedResolutions
+            for (i, r) in res.enumerated() {
+                if aborted(item) { return false }
+                item.setStep(Double(i) / Double(res.count), Double(i + 1) / Double(res.count))
+                item.detail = "Downloading \(r.label)…"
+                let args = base + ["-P", dir.path, "-o", name + " [%(resolution)s].%(ext)s",
+                                   "-f", "bv*+ba/b", "-S", (r == .source ? "res" : "res:\(r.rawValue)") + ",vcodec:h264",
+                                   "--merge-output-format", "mp4", "--remux-video", "mp4", url]
+                if !(await instagramFetch(tools.yt, args, item)) { ok = false }
+            }
+            return ok
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Downloader-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // Always the best source: posts are small, and in-between sizes (472p) would miss the chosen one.
+        item.detail = "Downloading source…"
+        item.setStep(0, 0.35)
+        let args = base + ["-P", tmp.path, "-o", name + ".%(ext)s", "-f", "bv*+ba/b",
+                           "-S", "res", "--merge-output-format", "mkv", url]
+        var ok = await instagramFetch(tools.yt, args, item)
+        if aborted(item) { return false }
+        let media = mediaFiles(in: tmp)
+        if media.isEmpty { return false }
+        for (i, file) in media.enumerated() {
+            if aborted(item) { return false }
+            let span = 0.65 / Double(media.count)
+            if !(await encodeVersions(of: file, into: dir, item, tools, stepFrom: 0.35 + span * Double(i),
+                                      stepTo: 0.35 + span * Double(i + 1), shortSide: true)) { ok = false }
+        }
+        return ok
+    }
+
+    /// Runs yt-dlp for a post. Photos (and silent videos, for MP3) inside a post with several
+    /// items are reported as errors by yt-dlp, but don't count as a failure if a video was saved.
+    private func instagramFetch(_ yt: String, _ args: [String], _ item: QueueItem) async -> Bool {
+        let before = item.log.count
+        let ok = await ytDlp(yt, args, item)
+        let lines = item.log.dropFirst(before).split(separator: "\n")
+        let got = lines.contains { $0.hasPrefix("[download] Destination: ") || $0.contains("has already been downloaded") }
+        let errors = lines.filter { $0.hasPrefix("ERROR:") }
+        let isPhoto = { (l: Substring) in l.contains("No video formats found") || l.contains("There is no video in this post") }
+        let isSilent = { (l: Substring) in l.contains("Requested format is not available") }
+        if ok && got { return true }
+        if got && !errors.isEmpty && errors.allSatisfy({ isPhoto($0) || isSilent($0) }) { return true }
+
+        if errors.contains(where: { $0.range(of: "log in|login|logged-in|registered users|restricted video|rate-limit|empty media response",
+                                             options: [.regularExpression, .caseInsensitive]) != nil }) {
+            item.failure = "Not public, or Instagram is blocking — try later"
+            item.log += "Only public posts can be downloaded. If you can open this one without logging in, Instagram is limiting downloads — wait a while and retry.\n"
+        } else if !got && errors.contains(where: isSilent) {
+            item.failure = "This video has no sound"
+        } else if !got && (errors.isEmpty && ok || errors.contains(where: isPhoto)) {
+            item.failure = "No video in this post"
+        }
+        return false
+    }
+
+    private func mediaFiles(in dir: URL) -> [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { !["part", "ytdl", "json", "jpg", "webp", "png"].contains($0.pathExtension) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
     private func processLocal(_ file: URL, _ item: QueueItem, _ tools: ToolPaths) async -> Bool {
@@ -461,10 +572,14 @@ final class Queue: ObservableObject {
     }
 
     /// Encodes one file into every selected resolution with the item's compression.
-    private func encodeVersions(of file: URL, into dir: URL, _ item: QueueItem, _ tools: ToolPaths, stepFrom: Double) async -> Bool {
+    /// `shortSide`: measure portrait videos by width, so 720×1280 counts as 720p.
+    private func encodeVersions(of file: URL, into dir: URL, _ item: QueueItem, _ tools: ToolPaths,
+                                stepFrom: Double, stepTo: Double = 1, shortSide: Bool = false) async -> Bool {
         let s = item.settings
         let info = await probe(file, tools.probe, item)
-        guard let srcH = info.height else { item.log += "No video stream in \(file.lastPathComponent)\n"; return false }
+        guard let height = info.height else { item.log += "No video stream in \(file.lastPathComponent)\n"; return false }
+        let portrait = shortSide && (info.width ?? height) < height
+        let srcH = portrait ? info.width! : height
         let title = file.deletingPathExtension().lastPathComponent
         let comp: Compression = s.compression == .none ? .high : s.compression
 
@@ -485,7 +600,7 @@ final class Queue: ObservableObject {
         var ok = true
         for (i, h) in heights.enumerated() {
             if aborted(item) { return false }
-            let span = (1 - stepFrom) / Double(max(heights.count, 1))
+            let span = (stepTo - stepFrom) / Double(max(heights.count, 1))
             item.setStep(stepFrom + span * Double(i), stepFrom + span * Double(i + 1))
             var tag = "\(h)p-\(comp.tag)"
             if s.hevc { tag += "-hevc" }
@@ -493,7 +608,7 @@ final class Queue: ObservableObject {
             if !item.isCollection { item.detail = "Encoding \(h)p · \(comp.label)\(s.hevc ? " · H.265" : "")…" }
 
             var args = ["-i", file.path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0"]
-            if h != srcH { args += ["-vf", "scale=-2:\(h)"] }
+            if h != srcH { args += ["-vf", portrait ? "scale=\(h):-2" : "scale=-2:\(h)"] }
             args += s.hevc ? ["-c:v", "libx265", "-tag:v", "hvc1", "-x265-params", "log-level=error"] : ["-c:v", "libx264"]
             args += ["-preset", "medium", "-crf", "\(comp.crf(hevc: s.hevc))", "-pix_fmt", "yuv420p",
                      "-c:a", "aac", "-b:a", comp.audioBitrate, "-movflags", "+faststart", out.path]
@@ -523,8 +638,8 @@ final class Queue: ObservableObject {
             item.log += line + "\n"
             if !item.isCollection, line.hasPrefix("[download] Destination: ") {
                 var name = URL(fileURLWithPath: String(line.dropFirst(24))).deletingPathExtension().lastPathComponent
-                if let r = name.range(of: #"\.f\d+$"#, options: .regularExpression) { name.removeSubrange(r) }
-                if let r = name.range(of: #" \[\d+p\]$"#, options: .regularExpression) { name.removeSubrange(r) }
+                if let r = name.range(of: #"\.f(\d+|dash-\w+)$"#, options: .regularExpression) { name.removeSubrange(r) }
+                if let r = name.range(of: #" \[(\d+p|\d+x\d+)\]$"#, options: .regularExpression) { name.removeSubrange(r) }
                 item.title = name
             }
             if line.contains("has already been downloaded") && !item.isCollection { item.detail = "Already downloaded" }
@@ -545,17 +660,18 @@ final class Queue: ObservableObject {
         } == 0
     }
 
-    private func probe(_ file: URL, _ ffprobe: String, _ item: QueueItem) async -> (height: Int?, duration: Double?) {
+    private func probe(_ file: URL, _ ffprobe: String, _ item: QueueItem) async -> (width: Int?, height: Int?, duration: Double?) {
         var out: [String] = []
         _ = await exec(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                                 "-show_entries", "stream=height:format=duration",
+                                 "-show_entries", "stream=width,height:format=duration",
                                  "-of", "default=nw=1", file.path], item: item) { out.append($0) }
-        var h: Int?, d: Double?
+        var w: Int?, h: Int?, d: Double?
         for l in out {
+            if l.hasPrefix("width="), w == nil { w = Int(l.dropFirst(6)) }
             if l.hasPrefix("height="), h == nil { h = Int(l.dropFirst(7)) }
             if l.hasPrefix("duration=") { d = Double(l.dropFirst(9)) }
         }
-        return (h, d)
+        return (w, h, d)
     }
 
     /// Runs a tool, delivering each output line on the main actor. Returns the exit code.
@@ -790,7 +906,7 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Caption("Add to queue")
                 HStack(spacing: 10) {
-                    TextField("Video, playlist or channel link — or drop files", text: $input)
+                    TextField("Video, Reel, playlist or channel link — or drop files", text: $input)
                         .textFieldStyle(.plain)
                         .font(.system(size: 13))
                         .padding(.horizontal, 12)
