@@ -492,24 +492,32 @@ final class Queue: ObservableObject {
                                                           "--embed-thumbnail", url], item)
         }
 
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Downloader-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
         if s.compression == .none {
+            // Some Reels have separate streams only as VP9, which QuickTime plays as sound without
+            // a picture. Instagram's ready-made files (ids without "dash") are H.264, so use those then.
             var ok = true
             let res = s.sortedResolutions
             for (i, r) in res.enumerated() {
                 if aborted(item) { return false }
                 item.setStep(Double(i) / Double(res.count), Double(i + 1) / Double(res.count))
                 item.detail = "Downloading \(r.label)…"
-                let args = base + ["-P", dir.path, "-o", name + " [%(resolution)s].%(ext)s",
-                                   "-f", "bv*+ba/b", "-S", (r == .source ? "res" : "res:\(r.rawValue)") + ",vcodec:h264",
+                let part = tmp.appendingPathComponent("\(i)")
+                let args = base + ["-P", part.path, "-o", name + ".%(ext)s",
+                                   "-f", "bv*[vcodec^=avc1]+ba/bv*[vcodec^=avc1]/bv*[format_id!^=dash]/bv*+ba/b",
+                                   "-S", r == .source ? "res" : "res:\(r.rawValue)",
                                    "--merge-output-format", "mp4", "--remux-video", "mp4", url]
                 if !(await instagramFetch(tools.yt, args, item)) { ok = false }
+                for file in mediaFiles(in: part) {
+                    if aborted(item) { return false }
+                    if !(await savePlayable(file, max: r, into: dir, item, tools)) { ok = false }
+                }
             }
             return ok
         }
-
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("Downloader-\(UUID().uuidString)")
-        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
 
         // Always the best source: posts are small, and in-between sizes (472p) would miss the chosen one.
         item.detail = "Downloading source…"
@@ -527,6 +535,36 @@ final class Queue: ObservableObject {
                                       stepTo: 0.35 + span * Double(i + 1), shortSide: true)) { ok = false }
         }
         return ok
+    }
+
+    /// Saves a video as `Title [WxH].mp4`: as it is when it's H.264/H.265 and small enough, else converted to H.264.
+    private func savePlayable(_ file: URL, max r: Resolution, into dir: URL, _ item: QueueItem, _ tools: ToolPaths) async -> Bool {
+        let info = await probe(file, tools.probe, item)
+        guard var w = info.width, var h = info.height else { item.log += "No video stream in \(file.lastPathComponent)\n"; return false }
+        let title = file.deletingPathExtension().lastPathComponent
+        let tooBig = r != .source && min(w, h) > r.rawValue
+        if tooBig {
+            let factor = Double(r.rawValue) / Double(min(w, h))
+            (w, h) = (Int((Double(w) * factor / 2).rounded()) * 2, Int((Double(h) * factor / 2).rounded()) * 2)
+        }
+        let out = dir.appendingPathComponent("\(title) [\(w)x\(h)].mp4")
+        if !tooBig && ["h264", "hevc"].contains(info.codec) {
+            do {
+                try? FileManager.default.removeItem(at: out)
+                try FileManager.default.moveItem(at: file, to: out)
+            } catch { item.log += "Could not save \(out.lastPathComponent): \(error.localizedDescription)\n"; return false }
+        } else {
+            item.detail = "Converting to H.264…"
+            let args = ["-i", file.path, "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", "-vf", "scale=\(w & ~1):\(h & ~1)",
+                        "-c:v", "libx264", "-preset", "medium", "-crf", "\(Compression.high.crf(hevc: false))", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac", "-b:a", Compression.high.audioBitrate, "-movflags", "+faststart", out.path]
+            guard await ffmpeg(tools.ff, args, duration: info.duration, item) else {
+                try? FileManager.default.removeItem(at: out)
+                return false
+            }
+        }
+        item.log += "✓ \(out.lastPathComponent)\n"
+        return true
     }
 
     /// Runs yt-dlp for a post. Photos (and silent videos, for MP3) inside a post with several
@@ -639,7 +677,7 @@ final class Queue: ObservableObject {
             if !item.isCollection, line.hasPrefix("[download] Destination: ") {
                 var name = URL(fileURLWithPath: String(line.dropFirst(24))).deletingPathExtension().lastPathComponent
                 if let r = name.range(of: #"\.f(\d+|dash-\w+)$"#, options: .regularExpression) { name.removeSubrange(r) }
-                if let r = name.range(of: #" \[(\d+p|\d+x\d+)\]$"#, options: .regularExpression) { name.removeSubrange(r) }
+                if let r = name.range(of: #" \[\d+p\]$"#, options: .regularExpression) { name.removeSubrange(r) }
                 item.title = name
             }
             if line.contains("has already been downloaded") && !item.isCollection { item.detail = "Already downloaded" }
@@ -660,18 +698,19 @@ final class Queue: ObservableObject {
         } == 0
     }
 
-    private func probe(_ file: URL, _ ffprobe: String, _ item: QueueItem) async -> (width: Int?, height: Int?, duration: Double?) {
+    private func probe(_ file: URL, _ ffprobe: String, _ item: QueueItem) async -> (codec: String, width: Int?, height: Int?, duration: Double?) {
         var out: [String] = []
         _ = await exec(ffprobe, ["-v", "error", "-select_streams", "v:0",
-                                 "-show_entries", "stream=width,height:format=duration",
+                                 "-show_entries", "stream=codec_name,width,height:format=duration",
                                  "-of", "default=nw=1", file.path], item: item) { out.append($0) }
-        var w: Int?, h: Int?, d: Double?
+        var codec = "", w: Int?, h: Int?, d: Double?
         for l in out {
+            if l.hasPrefix("codec_name="), codec.isEmpty { codec = String(l.dropFirst(11)) }
             if l.hasPrefix("width="), w == nil { w = Int(l.dropFirst(6)) }
             if l.hasPrefix("height="), h == nil { h = Int(l.dropFirst(7)) }
             if l.hasPrefix("duration=") { d = Double(l.dropFirst(9)) }
         }
-        return (w, h, d)
+        return (codec, w, h, d)
     }
 
     /// Runs a tool, delivering each output line on the main actor. Returns the exit code.

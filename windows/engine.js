@@ -466,23 +466,32 @@ class Queue extends EventEmitter {
         '-x', '--audio-format', 'mp3', '--audio-quality', '0', '--embed-thumbnail', url]);
     }
 
-    if (s.compression === 'none') {
-      let ok = true;
-      const res = sortedRes(s);
-      for (const [i, r] of res.entries()) {
-        if (this.aborted(item)) return false;
-        this.setStep(item, i / res.length, (i + 1) / res.length);
-        say(`Downloading ${resLabel(r)}…`);
-        const args = [...base, '-P', dir, '-o', `${name} [%(resolution)s].%(ext)s`,
-          '-f', 'bv*+ba/b', '-S', `${r === 0 ? 'res' : `res:${r}`},vcodec:h264`,
-          '--merge-output-format', 'mp4', '--remux-video', 'mp4', url];
-        if (!(await this.instagramFetch(item, t.yt, args))) ok = false;
-      }
-      return ok;
-    }
-
     const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'Downloader-'));
     try {
+      if (s.compression === 'none') {
+        // Some Reels have separate streams only as VP9, which many players show as sound without
+        // a picture. Instagram's ready-made files (ids without "dash") are H.264, so use those then.
+        let ok = true;
+        const res = sortedRes(s);
+        for (const [i, r] of res.entries()) {
+          if (this.aborted(item)) return false;
+          this.setStep(item, i / res.length, (i + 1) / res.length);
+          say(`Downloading ${resLabel(r)}…`);
+          const part = path.join(tmp, String(i));
+          await fsp.mkdir(part);
+          const args = [...base, '-P', part, '-o', `${name}.%(ext)s`,
+            '-f', 'bv*[vcodec^=avc1]+ba/bv*[vcodec^=avc1]/bv*[format_id!^=dash]/bv*+ba/b',
+            '-S', r === 0 ? 'res' : `res:${r}`,
+            '--merge-output-format', 'mp4', '--remux-video', 'mp4', url];
+          if (!(await this.instagramFetch(item, t.yt, args))) ok = false;
+          for (const f of await mediaFiles(part)) {
+            if (this.aborted(item)) return false;
+            if (!(await this.savePlayable(item, path.join(part, f), r, dir, t))) ok = false;
+          }
+        }
+        return ok;
+      }
+
       // Always the best source: posts are small, and in-between sizes (472p) would miss the chosen one.
       say('Downloading source…');
       this.setStep(item, 0, 0.35);
@@ -500,6 +509,30 @@ class Queue extends EventEmitter {
     } finally {
       await fsp.rm(tmp, { recursive: true, force: true });
     }
+  }
+
+  /** Saves a video as `Title [WxH].mp4`: as it is when it's H.264/H.265 and small enough, else converted to H.264. */
+  async savePlayable(item, file, r, dir, t) {
+    const info = await this.probe(item, file, t.probe);
+    let { width: w, height: h } = info;
+    if (!w || !h) { this.logLine(item, `No video stream in ${path.basename(file)}`); return false; }
+    const tooBig = r !== 0 && Math.min(w, h) > r;
+    if (tooBig) {
+      const factor = r / Math.min(w, h);
+      [w, h] = [Math.round(w * factor / 2) * 2, Math.round(h * factor / 2) * 2];
+    }
+    const out = path.join(dir, `${path.parse(file).name} [${w}x${h}].mp4`);
+    if (!tooBig && ['h264', 'hevc'].includes(info.codec)) {
+      await fsp.copyFile(file, out); // copy: the temp folder can be on another drive
+    } else {
+      item.detail = 'Converting to H.264…'; this.changed();
+      const args = ['-i', file, '-map', '0:v:0', '-map', '0:a:0?', '-map_metadata', '0', '-vf', `scale=${w & ~1}:${h & ~1}`,
+        '-c:v', 'libx264', '-preset', 'medium', '-crf', String(COMPRESSION.high.crf[0]), '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', COMPRESSION.high.audio, '-movflags', '+faststart', out];
+      if (!(await this.ffmpeg(item, t.ff, args, info.duration))) { await fsp.rm(out, { force: true }); return false; }
+    }
+    this.logLine(item, `✓ ${path.basename(out)}`);
+    return true;
   }
 
   /** Runs yt-dlp for a post. Photos (and silent videos, for MP3) inside a post with several
@@ -587,7 +620,7 @@ class Queue extends EventEmitter {
       this.logLine(item, line);
       if (item.collection) return;
       if (line.startsWith('[download] Destination: ')) {
-        item.title = path.parse(line.slice(24)).name.replace(/\.f(\d+|dash-\w+)$/, '').replace(/ \[(\d+p|\d+x\d+)\]$/, '');
+        item.title = path.parse(line.slice(24)).name.replace(/\.f(\d+|dash-\w+)$/, '').replace(/ \[\d+p\]$/, '');
       }
       if (line.includes('has already been downloaded')) item.detail = 'Already downloaded';
       if (line.startsWith('[ExtractAudio]')) item.detail = 'Converting to MP3…';
@@ -612,13 +645,14 @@ class Queue extends EventEmitter {
   }
 
   async probe(item, file, ffprobe) {
-    const r = run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height:format=duration',
+    const r = run(ffprobe, ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height:format=duration',
       '-of', 'default=nw=1', file], { env: this.tools.env });
     await r.code;
+    const c = r.output.match(/^codec_name=(\S+)/m);
     const w = r.output.match(/^width=(\d+)/m);
     const h = r.output.match(/^height=(\d+)/m);
     const d = r.output.match(/^duration=([\d.]+)/m);
-    return { width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null, duration: d ? Number(d[1]) : null };
+    return { codec: c ? c[1] : '', width: w ? Number(w[1]) : null, height: h ? Number(h[1]) : null, duration: d ? Number(d[1]) : null };
   }
 }
 

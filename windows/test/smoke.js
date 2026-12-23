@@ -14,6 +14,7 @@ const { Tools, Queue, run, isInstagramPost, normalize } = require('../engine');
 const VIDEO = 'https://www.youtube.com/watch?v=jNQXAC9IVRw'; // "Me at the zoo", 19 s
 const CHANNEL = 'https://www.youtube.com/@jawed';
 const REEL = 'https://www.instagram.com/reel/Chunk8-jurw/?igsh=test'; // portrait 720×1280, silent
+const VP9_REEL = 'https://www.instagram.com/reels/DhLzME9Rhn6/'; // separate streams only in VP9 → must still arrive as H.264
 const CAROUSEL = 'https://www.instagram.com/p/BQ0eAlwhDrw/'; // three videos in one post
 const BOT_CHECK = /confirm you.re not a bot|Sign in to confirm|HTTP Error 429/i;
 
@@ -106,6 +107,7 @@ async function main() {
   fs.mkdirSync(instaOut);
   insta.add([REEL], { ...base, resolutions: [480], compression: 'small', wholePlaylist: true }, instaOut);
   insta.add([REEL], { ...base, format: 'mp3' }, instaOut);
+  insta.add([VP9_REEL], { ...base }, instaOut);
   insta.add([CAROUSEL], { ...base }, instaOut);
   await runQueue(insta);
   for (const i of insta.items) console.log(`  ${i.state.padEnd(7)} ${i.title} — ${i.detail}`);
@@ -114,8 +116,13 @@ async function main() {
   } else {
     const names = listFiles(instaOut).sort();
     const expected = ['BQ0dSaohpPW] [640x640', 'BQ0dT7RBFeF] [640x640', 'BQ0dTpOhuHT] [640x640', 'Chunk8-jurw] [480p-small']
-      .map(n => `Video by instagram [${n}].mp4`);
+      .map(n => `Video by instagram [${n}].mp4`).concat('Video by nick.zei [DhLzME9Rhn6] [720x1280].mp4');
     if (JSON.stringify(names) === JSON.stringify(expected) && insta.items[1].detail === 'This video has no sound') {
+      const p = run(tools.find('ffprobe'), ['-v', 'error', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0',
+        path.join(instaOut, 'Video by nick.zei [DhLzME9Rhn6] [720x1280].mp4')], { env: tools.env });
+      await p.code;
+      if (/h264/.test(p.output) && /aac/.test(p.output)) console.log('✓ VP9 Reel saved as H.264 with sound');
+      else fail(`VP9 Reel has streams: ${p.output}`);
       console.log('✓ Instagram Reel and post with several videos');
     } else {
       fail(`Instagram files: ${names.join(', ')}`);
